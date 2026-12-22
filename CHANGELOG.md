@@ -5,6 +5,22 @@ All notable user-facing changes are documented here. The project follows
 
 ## Unreleased
 
+## 1.4.1 - 2026-12-22
+
+### Fixed
+
+- **`close()` no longer unmaps a stream that another thread is using.** A
+  write that had passed its closed check, or a non-blocking `read()` or
+  `read_publication()` in the middle of its copy, could touch unmapped memory
+  and crash the process with a segmentation fault. `close()` now waits up to
+  `timeout` seconds for reads, writes and lock scopes in progress on the
+  handle; calls that arrive later raise `RuntimeError`. This adds about 1 µs
+  to each read and each write.
+- `close()` on a handle whose lock another thread holds waits for it instead
+  of failing at once, and a `close()` that fails leaves the handle usable.
+- `close()` no longer releases lock levels that the calling thread holds
+  through another handle to the same stream.
+
 ## 1.4.0 - 2026-10-07
 
 Measured on an 80-core Arm Neoverse-N1 (Linux 6.17, Python 3.13, NumPy 2.5,

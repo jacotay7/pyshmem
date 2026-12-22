@@ -1767,11 +1767,11 @@ def stat(name: str) -> dict[str, Any]:
 
 
 def _guarded_read(method):
-    """Count a blocking read as in flight so close() can wake and wait for it.
+    """Count a read as in flight so close() can wake and wait for it.
 
-    Only the blocking read methods are guarded: they can park on a handle for
-    a long time, while the non-blocking reads return in microseconds and stay
-    free of the extra locking on the real-time hot path.
+    Non-blocking reads are guarded too: NumPy releases the GIL while it copies
+    a large payload, so a close() in another thread could otherwise unmap the
+    segment in the middle of the copy.
     """
     if inspect.iscoroutinefunction(method):
 
@@ -1928,11 +1928,15 @@ class SharedMemory:
         self._lock_state_released = False
         # Lock levels acquired through *this* handle. The lock itself is
         # shared per name, so another handle's holder must not block close().
+        # Every write holds the lock, so this also counts writes in progress.
         self._held_depth = 0
-        # Reads in progress on this handle; close() waits for them to leave
-        # before unmapping so a blocked reader never touches freed memory.
+        # Reads in progress on this handle. close() waits for both counts
+        # before unmapping, so no thread ever touches freed memory.
         self._inflight_reads = 0
-        self._inflight_cond = threading.Condition()
+        # The hot path takes the lock itself: entering the Condition runs
+        # Python code and costs three times as much.
+        self._inflight_lock = threading.RLock()
+        self._inflight_cond = threading.Condition(self._inflight_lock)
         self._closing = False
         self._closed = False
         self._auto_unlink = False
@@ -2085,7 +2089,7 @@ class SharedMemory:
             )
 
     def _enter_read(self) -> None:
-        with self._inflight_cond:
+        with self._inflight_lock:
             self._ensure_open("read from")
             if self._closing:
                 raise RuntimeError(
@@ -2095,11 +2099,31 @@ class SharedMemory:
             self._inflight_reads += 1
 
     def _exit_read(self) -> None:
-        with self._inflight_cond:
+        with self._inflight_lock:
             self._inflight_reads -= 1
             # Only close() ever waits on the condition, and it sets _closing
             # under this same lock before waiting, so a reader that leaves
             # before then has nobody to wake.
+            if self._closing:
+                self._inflight_cond.notify_all()
+
+    def _enter_lock_scope(self) -> None:
+        """Count one lock level; the caller holds the per-name thread lock."""
+        with self._inflight_lock:
+            # close() may have run while this thread waited for the lock. A
+            # nested level is still allowed while close() waits for the scope
+            # around it to end.
+            self._ensure_open("acquire")
+            if self._closing and not self._held_depth:
+                raise RuntimeError(
+                    f"cannot acquire shared memory {self.name!r} while it is "
+                    "being closed"
+                )
+            self._held_depth += 1
+
+    def _exit_lock_scope(self) -> None:
+        with self._inflight_lock:
+            self._held_depth = max(0, self._held_depth - 1)
             if self._closing:
                 self._inflight_cond.notify_all()
 
@@ -2500,18 +2524,22 @@ class SharedMemory:
             )
         if not acquired_thread_lock:
             raise TimeoutError("timed out waiting for shared memory lock")
+        try:
+            self._enter_lock_scope()
+        except Exception:
+            self._lock_state.thread_lock.release()
+            raise
         thread_id = threading.get_ident()
         if self._lock_state.owner_thread_id == thread_id:
             self._lock_state.depth += 1
-            self._held_depth += 1
             self._lock_metadata_on_acquire()
             return
 
         # We hold thread_lock and own no file lock (depth 0), so it is safe to
         # rebind a stale handle left behind by an unlink()/recreate cycle
         # before we take the cross-process lock.
-        self._lock_state.refresh_if_stale()
         try:
+            self._lock_state.refresh_if_stale()
             _acquire_file_lock(
                 self._lock_state.file_handle,
                 timeout=(
@@ -2521,13 +2549,13 @@ class SharedMemory:
                 ),
                 poll_interval=poll_interval,
             )
-        except Exception:
+        except BaseException:
+            self._exit_lock_scope()
             self._lock_state.thread_lock.release()
             raise
 
         self._lock_state.owner_thread_id = thread_id
         self._lock_state.depth = 1
-        self._held_depth += 1
         self._lock_metadata_on_acquire()
 
     def release(self) -> None:
@@ -2540,11 +2568,12 @@ class SharedMemory:
             raise RuntimeError("cannot release a lock owned by another thread")
 
         self._lock_state.depth -= 1
-        self._held_depth = max(0, self._held_depth - 1)
         self._lock_metadata_on_release()
         if self._lock_state.depth == 0:
             self._lock_state.owner_thread_id = None
             _release_file_lock(self._lock_state.file_handle)
+        # Last: close() may unmap the segments as soon as the count is zero.
+        self._exit_lock_scope()
         self._lock_state.thread_lock.release()
 
     def locked(
@@ -2811,41 +2840,43 @@ class SharedMemory:
         """Close this local handle without destroying the underlying stream.
 
         Reads blocked on this handle in other threads are woken and raise
-        ``RuntimeError``; close waits up to ``timeout`` seconds for them to
-        leave before unmapping the segments.
+        ``RuntimeError``; close waits up to ``timeout`` seconds for them, and
+        for writes and lock scopes in progress on this handle, to end before
+        unmapping the segments. Later calls raise ``RuntimeError``. When
+        something is still in progress after ``timeout``, close raises
+        ``RuntimeError`` and leaves the handle open.
         """
         if self._closed:
             return
+        # Lock levels of this thread cannot end while it waits here; they are
+        # released below.
+        own_lock = self._lock_owned_by_current_thread()
+        deadline = time.monotonic() + max(0.0, float(timeout))
         with self._inflight_cond:
             self._closing = True
-        if self._inflight_reads:
-            if self._notify and self._seq_word_addr is not None:
-                _futex_wake(self._seq_word_addr)
-            deadline = time.monotonic() + max(0.0, float(timeout))
-            with self._inflight_cond:
-                while self._inflight_reads:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        self._closing = False
+            while self._inflight_reads or (self._held_depth and not own_lock):
+                if self._notify and self._seq_word_addr is not None:
+                    _futex_wake(self._seq_word_addr)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    self._closing = False
+                    if self._inflight_reads:
                         raise RuntimeError(
                             f"cannot close shared memory {self.name!r}: "
                             f"{self._inflight_reads} read(s) did not finish"
                         )
-                    self._inflight_cond.wait(min(remaining, 0.05))
-                    if self._notify and self._seq_word_addr is not None:
-                        _futex_wake(self._seq_word_addr)
-        if self._lock_state.owner_thread_id is not None:
-            if self._lock_owned_by_current_thread():
-                while self._lock_state.owner_thread_id is not None:
-                    self.release()
-            elif self._held_depth > 0:
-                # Another thread is inside this handle's lock scope.
-                raise RuntimeError(
-                    "cannot close shared memory while another thread "
-                    "owns its lock"
-                )
-            # Otherwise another handle holds the per-name lock; that handle
-            # keeps the shared lock state alive and this one can close.
+                    raise RuntimeError(
+                        "cannot close shared memory while another thread "
+                        "owns its lock"
+                    )
+                self._inflight_cond.wait(min(remaining, 0.05))
+            if self._closed:  # another thread closed it meanwhile
+                return
+            # Only this handle's levels: another handle that holds the
+            # per-name lock keeps it, and keeps the shared lock state alive.
+            while self._held_depth:
+                self.release()
+            self._closed = True
         for segment in (
             self._gpu_handle_shm,
             self._metadata_shm,
@@ -2871,7 +2902,6 @@ class SharedMemory:
             self._gpu_tensor = None
         self._pinned_staging = None
         self._cuda_sync_events.clear()
-        self._closed = True
         if not self._lock_state_released:
             _release_lock_state(self._lock_state)
             self._lock_state_released = True
@@ -3004,6 +3034,7 @@ class SharedMemory:
             else:
                 self._finish_write()
 
+    @_guarded_read
     def read(
         self,
         *,
@@ -3064,6 +3095,7 @@ class SharedMemory:
             poll_interval, out=out, timeout=timeout
         )
 
+    @_guarded_read
     def read_publication(
         self,
         *,

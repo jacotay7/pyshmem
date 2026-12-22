@@ -105,7 +105,8 @@ jobs:
       fail-fast: false
       matrix:
         os:
-          - ubuntu-latest
+          # Not ubuntu-latest: 26.04 has no Python 3.9 build.
+          - ubuntu-24.04
           - macos-latest
         python-version:
           - "3.9"

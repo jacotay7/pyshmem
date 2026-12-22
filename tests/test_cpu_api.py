@@ -3033,11 +3033,124 @@ def test_close_refuses_a_handle_locked_by_another_thread(shm_name):
     worker, release = _hold_lock_in_thread(writer)
     try:
         with pytest.raises(RuntimeError, match="another thread owns its lock"):
-            writer.close()
+            writer.close(timeout=0.05)
+        # The failed close leaves the handle usable.
+        assert writer.count == 0
+        np.testing.assert_array_equal(writer.read(), np.zeros(2))
     finally:
         release.set()
         worker.join(5.0)
         writer.unlink()
+
+
+def test_close_waits_for_a_lock_scope_in_another_thread(shm_name):
+    writer = pyshmem.create(shm_name, shape=(2,), dtype=np.float32)
+    worker, release = _hold_lock_in_thread(writer)
+    timer = threading.Timer(0.1, release.set)
+    timer.start()
+    try:
+        writer.close(timeout=10.0)
+        assert release.is_set()
+        with pytest.raises(RuntimeError, match="closed"):
+            writer.read()
+    finally:
+        release.set()
+        worker.join(5.0)
+        pyshmem.unlink(shm_name)
+
+
+def test_close_keeps_the_lock_this_thread_holds_on_another_handle(shm_name):
+    writer = pyshmem.create(shm_name, shape=(2,), dtype=np.float32)
+    other = pyshmem.open(shm_name)
+    try:
+        with writer.locked():
+            other.close()
+            writer.write_locked(np.ones(2))
+        assert writer.count == 1
+    finally:
+        writer.unlink()
+
+
+def test_write_waiting_for_the_lock_fails_when_the_handle_closes(shm_name):
+    # The write passes its closed check, then waits for the lock that another
+    # handle holds. Continuing after close() would write to unmapped memory.
+    holder = pyshmem.create(shm_name, shape=(2,), dtype=np.float32)
+    writer = pyshmem.open(shm_name)
+    worker, release = _hold_lock_in_thread(holder)
+    errors = []
+
+    def _write():
+        try:
+            writer.write(np.ones(2))
+        except Exception as exc:
+            errors.append(exc)
+
+    waiting = threading.Thread(target=_write, daemon=True)
+    try:
+        waiting.start()
+        time.sleep(0.1)
+        writer.close()
+        release.set()
+        waiting.join(5.0)
+        assert not waiting.is_alive()
+        assert len(errors) == 1 and isinstance(errors[0], RuntimeError)
+        assert "closed shared memory" in str(errors[0])
+        assert holder.count == 0
+    finally:
+        release.set()
+        worker.join(5.0)
+        holder.unlink()
+
+
+_CLOSE_RACE = """
+import sys, threading, time
+import numpy as np
+import pyshmem
+
+name, call = sys.argv[1:]
+payload = np.ones((1024, 1024), dtype=np.float32)
+out = np.empty_like(payload)
+owner = pyshmem.create(name, shape=payload.shape, dtype=np.float32)
+try:
+    for attempt in range(60):
+        handle = pyshmem.open(name)
+        started = threading.Event()
+
+        def run():
+            try:
+                while True:
+                    if call == "write":
+                        handle.write(payload)
+                    elif call == "read":
+                        handle.read(out=out)
+                    else:
+                        handle.read_publication(out=out)
+                    started.set()
+            except RuntimeError:
+                pass
+
+        thread = threading.Thread(target=run)
+        thread.start()
+        started.wait()
+        time.sleep(attempt * 2e-5)
+        handle.close()
+        thread.join()
+finally:
+    owner.unlink()
+"""
+
+
+@pytest.mark.parametrize("call", ["write", "read", "read_publication"])
+def test_close_during_a_copy_does_not_crash(shm_name, call):
+    # NumPy releases the GIL while it copies, so an unguarded close() unmaps
+    # the segment under the copy. In a subprocess: the failure is a SIGSEGV.
+    result = subprocess.run(
+        [sys.executable, "-c", _CLOSE_RACE, shm_name, call],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 @pytest.mark.parametrize("notify", [False, True])
